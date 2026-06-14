@@ -1,0 +1,6 @@
+[project]
+name = "bamboo-ecies-ed25519-morus"
+slug = "bamboo-ecies-ed25519-morus"
+
+[amem]
+server = "https://amem.flusci.org"
