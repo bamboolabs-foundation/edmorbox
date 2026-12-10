@@ -3,578 +3,356 @@
 //
 // Origin: https://github.com/jedisct1/rust-morus/blob/342cd3c35fabe9e4f2f04f209fbb1160e647bc48/src/lib.rs
 // Modifications:
-// - thiserror-no-std impl instead of std::error::Error of lines 20-21
-// - readability modifications
+// - crate `Error` instead of the upstream error type
+// - lane-wise state update; associated data absorbed without computing discarded keystream
+// - out-of-place `encrypt_to`/`decrypt_to`; constant-time tag check via `subtle`
+// - state zeroized on drop; `Vec` APIs behind the `alloc` feature
 
-use arrayref::{array_mut_ref, array_ref};
+//! [MORUS-1280-128](https://competitions.cr.yp.to/round3/morusv2.pdf) authenticated cipher.
+//!
+//! Every method consumes the [`Morus`] instance: one key/nonce pair, one message.
+//!
+//! ```
+//! use ecies_ed25519_morus::morus::Morus;
+//!
+//! let (key, nonce) = ([7; 16], [9; 16]);
+//! let mut buffer = *b"attack at dawn";
+//! let tag = Morus::new(&nonce, &key).encrypt_in_place(&mut buffer, b"ad");
+//! Morus::new(&nonce, &key).decrypt_in_place(&mut buffer, &tag, b"ad")?;
+//! assert_eq!(&buffer, b"attack at dawn");
+//! # Ok::<(), ecies_ed25519_morus::Error>(())
+//! ```
 
-/// Morus-1280-128 authentication tag
-pub type Tag = [u8; 16]; // 128-bit
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Morus-1280-128 key
-pub type Key = [u8; 16]; // 128-bit
+use crate::Error;
 
-/// Morus-1280-128 nonce
-pub type Nonce = [u8; 16]; // 128-bit
+/// MORUS-1280-128 authentication tag.
+pub type Tag = [u8; 16];
+
+/// MORUS-1280-128 key.
+pub type Key = [u8; 16];
+
+/// MORUS-1280-128 nonce.
+pub type Nonce = [u8; 16];
+
+const BLOCK: usize = 32;
+
+/// Fibonacci sequence mod 256: `const0 ‖ const1` of the specification.
+const FIBONACCI: [u8; BLOCK] = [
+    0x00, 0x01, 0x01, 0x02, 0x03, 0x05, 0x08, 0x0d, 0x15, 0x22, 0x37, 0x59, 0x90, 0xe9, 0x79, 0x62,
+    0xdb, 0x3d, 0x18, 0x55, 0x6d, 0xc2, 0x2f, 0xf1, 0x20, 0x11, 0x31, 0x42, 0x73, 0xb5, 0x28, 0xdd,
+];
 
 #[repr(align(32))]
-#[derive(Debug, Clone, Copy)]
-struct Lane {
-    inner: [u64; 4],
-}
+#[derive(Clone, Copy, Zeroize)]
+struct Lane([u64; 4]);
 
 impl Lane {
-    #[inline]
-    fn from_bytes(source: &[u8; 32]) -> Self {
-        Lane {
-            inner: [
-                u64::from_le_bytes(*array_ref![source, 0, 8]),
-                u64::from_le_bytes(*array_ref![source, 8, 8]),
-                u64::from_le_bytes(*array_ref![source, 16, 8]),
-                u64::from_le_bytes(*array_ref![source, 24, 8]),
-            ],
+    const ZERO: Self = Self([0; 4]);
+
+    #[inline(always)]
+    fn from_bytes(bytes: &[u8; BLOCK]) -> Self {
+        Self(core::array::from_fn(|i| {
+            let mut word = [0; 8];
+            word.copy_from_slice(&bytes[8 * i..][..8]);
+            u64::from_le_bytes(word)
+        }))
+    }
+
+    /// Zero-pads a partial block.
+    #[inline(always)]
+    fn from_partial(bytes: &[u8]) -> Self {
+        let mut block = [0; BLOCK];
+        block[..bytes.len()].copy_from_slice(bytes);
+        Self::from_bytes(&block)
+    }
+
+    #[inline(always)]
+    fn to_bytes(self) -> [u8; BLOCK] {
+        let mut bytes = [0; BLOCK];
+        for (chunk, word) in bytes.chunks_exact_mut(8).zip(self.0) {
+            chunk.copy_from_slice(&word.to_le_bytes());
         }
+        bytes
     }
 
-    #[inline]
-    fn write(&self, destination: &mut [u8; 32]) {
-        array_mut_ref![destination, 0, 8].copy_from_slice(&self.inner[0].to_le_bytes());
-        array_mut_ref![destination, 8, 8].copy_from_slice(&self.inner[1].to_le_bytes());
-        array_mut_ref![destination, 16, 8].copy_from_slice(&self.inner[2].to_le_bytes());
-        array_mut_ref![destination, 24, 8].copy_from_slice(&self.inner[3].to_le_bytes());
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] ^ other.0[i]))
+    }
+
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i] & other.0[i]))
+    }
+
+    #[inline(always)]
+    fn rotl(self, bits: u32) -> Self {
+        Self(self.0.map(|word| word.rotate_left(bits)))
+    }
+
+    /// Word permutation: word `i` of the result is word `order[i]` of `self`.
+    #[inline(always)]
+    fn words(self, order: [usize; 4]) -> Self {
+        Self(order.map(|i| self.0[i]))
     }
 }
 
-#[repr(align(32))]
-#[derive(Debug, Clone, Copy)]
-struct State {
-    inner: [Lane; 5],
-}
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct State([Lane; 5]);
 
 impl State {
-    fn update(&mut self, input: Lane) {
-        let s = &mut self.inner;
-        s[0].inner[0] ^= s[3].inner[0];
-        s[0].inner[1] ^= s[3].inner[1];
-        s[0].inner[2] ^= s[3].inner[2];
-        s[0].inner[3] ^= s[3].inner[3];
-
-        let t = s[3].inner[3];
-        s[3].inner[3] = s[3].inner[2];
-        s[3].inner[2] = s[3].inner[1];
-        s[3].inner[1] = s[3].inner[0];
-        s[3].inner[0] = t;
-        s[0].inner[0] ^= s[1].inner[0] & s[2].inner[0];
-        s[0].inner[1] ^= s[1].inner[1] & s[2].inner[1];
-        s[0].inner[2] ^= s[1].inner[2] & s[2].inner[2];
-        s[0].inner[3] ^= s[1].inner[3] & s[2].inner[3];
-        s[0].inner[0] = s[0].inner[0].rotate_left(13);
-        s[0].inner[1] = s[0].inner[1].rotate_left(13);
-        s[0].inner[2] = s[0].inner[2].rotate_left(13);
-        s[0].inner[3] = s[0].inner[3].rotate_left(13);
-        s[1].inner[0] ^= input.inner[0];
-        s[1].inner[1] ^= input.inner[1];
-        s[1].inner[2] ^= input.inner[2];
-        s[1].inner[3] ^= input.inner[3];
-        s[1].inner[0] ^= s[4].inner[0];
-        s[1].inner[1] ^= s[4].inner[1];
-        s[1].inner[2] ^= s[4].inner[2];
-        s[1].inner[3] ^= s[4].inner[3];
-        s[4].inner.swap(3, 1);
-        s[4].inner.swap(2, 0);
-        s[1].inner[0] ^= s[2].inner[0] & s[3].inner[0];
-        s[1].inner[1] ^= s[2].inner[1] & s[3].inner[1];
-        s[1].inner[2] ^= s[2].inner[2] & s[3].inner[2];
-        s[1].inner[3] ^= s[2].inner[3] & s[3].inner[3];
-        s[1].inner[0] = s[1].inner[0].rotate_left(46);
-        s[1].inner[1] = s[1].inner[1].rotate_left(46);
-        s[1].inner[2] = s[1].inner[2].rotate_left(46);
-        s[1].inner[3] = s[1].inner[3].rotate_left(46);
-        s[2].inner[0] ^= input.inner[0];
-        s[2].inner[1] ^= input.inner[1];
-        s[2].inner[2] ^= input.inner[2];
-        s[2].inner[3] ^= input.inner[3];
-        s[2].inner[0] ^= s[0].inner[0];
-        s[2].inner[1] ^= s[0].inner[1];
-        s[2].inner[2] ^= s[0].inner[2];
-        s[2].inner[3] ^= s[0].inner[3];
-
-        let t = s[0].inner[0];
-        s[0].inner[0] = s[0].inner[1];
-        s[0].inner[1] = s[0].inner[2];
-        s[0].inner[2] = s[0].inner[3];
-        s[0].inner[3] = t;
-        s[2].inner[0] ^= s[3].inner[0] & s[4].inner[0];
-        s[2].inner[1] ^= s[3].inner[1] & s[4].inner[1];
-        s[2].inner[2] ^= s[3].inner[2] & s[4].inner[2];
-        s[2].inner[3] ^= s[3].inner[3] & s[4].inner[3];
-        s[2].inner[0] = s[2].inner[0].rotate_left(38);
-        s[2].inner[1] = s[2].inner[1].rotate_left(38);
-        s[2].inner[2] = s[2].inner[2].rotate_left(38);
-        s[2].inner[3] = s[2].inner[3].rotate_left(38);
-        s[3].inner[0] ^= input.inner[0];
-        s[3].inner[1] ^= input.inner[1];
-        s[3].inner[2] ^= input.inner[2];
-        s[3].inner[3] ^= input.inner[3];
-        s[3].inner[0] ^= s[1].inner[0];
-        s[3].inner[1] ^= s[1].inner[1];
-        s[3].inner[2] ^= s[1].inner[2];
-        s[3].inner[3] ^= s[1].inner[3];
-        s[1].inner.swap(3, 1);
-        s[1].inner.swap(2, 0);
-        s[3].inner[0] ^= s[4].inner[0] & s[0].inner[0];
-        s[3].inner[1] ^= s[4].inner[1] & s[0].inner[1];
-        s[3].inner[2] ^= s[4].inner[2] & s[0].inner[2];
-        s[3].inner[3] ^= s[4].inner[3] & s[0].inner[3];
-        s[3].inner[0] = s[3].inner[0].rotate_left(7);
-        s[3].inner[1] = s[3].inner[1].rotate_left(7);
-        s[3].inner[2] = s[3].inner[2].rotate_left(7);
-        s[3].inner[3] = s[3].inner[3].rotate_left(7);
-        s[4].inner[0] ^= input.inner[0];
-        s[4].inner[1] ^= input.inner[1];
-        s[4].inner[2] ^= input.inner[2];
-        s[4].inner[3] ^= input.inner[3];
-        s[4].inner[0] ^= s[2].inner[0];
-        s[4].inner[1] ^= s[2].inner[1];
-        s[4].inner[2] ^= s[2].inner[2];
-        s[4].inner[3] ^= s[2].inner[3];
-
-        let t = s[2].inner[3];
-        s[2].inner[3] = s[2].inner[2];
-        s[2].inner[2] = s[2].inner[1];
-        s[2].inner[1] = s[2].inner[0];
-        s[2].inner[0] = t;
-        s[4].inner[0] ^= s[0].inner[0] & s[1].inner[0];
-        s[4].inner[1] ^= s[0].inner[1] & s[1].inner[1];
-        s[4].inner[2] ^= s[0].inner[2] & s[1].inner[2];
-        s[4].inner[3] ^= s[0].inner[3] & s[1].inner[3];
-        s[4].inner[0] = s[4].inner[0].rotate_left(4);
-        s[4].inner[1] = s[4].inner[1].rotate_left(4);
-        s[4].inner[2] = s[4].inner[2].rotate_left(4);
-        s[4].inner[3] = s[4].inner[3].rotate_left(4);
-    }
-
-    pub fn new(key: &Key, nonce: &Nonce) -> Self {
-        let c = [
-            0x00, 0x01, 0x01, 0x02, 0x03, 0x05, 0x08, 0x0d, 0x15, 0x22, 0x37, 0x59, 0x90, 0xe9,
-            0x79, 0x62, 0xdb, 0x3d, 0x18, 0x55, 0x6d, 0xc2, 0x2f, 0xf1, 0x20, 0x11, 0x31, 0x42,
-            0x73, 0xb5, 0x28, 0xdd,
-        ];
-        let k0 = u64::from_le_bytes(*array_ref![key, 0, 8]);
-        let k1 = u64::from_le_bytes(*array_ref![key, 8, 8]);
-        let mut state = State {
-            inner: [
-                Lane {
-                    inner: [
-                        u64::from_le_bytes(*array_ref![nonce, 0, 8]),
-                        u64::from_le_bytes(*array_ref![nonce, 8, 8]),
-                        0,
-                        0,
-                    ],
-                },
-                Lane {
-                    inner: [k0, k1, k0, k1],
-                },
-                Lane {
-                    inner: [!0, !0, !0, !0],
-                },
-                Lane {
-                    inner: [0, 0, 0, 0],
-                },
-                Lane::from_bytes(&c),
-            ],
-        };
-
+    fn new(key: &Key, nonce: &Nonce) -> Self {
+        let k = Lane::from_partial(key).words([0, 1, 0, 1]);
+        let mut state = Self([
+            Lane::from_partial(nonce),
+            k,
+            Lane([!0; 4]),
+            Lane::ZERO,
+            Lane::from_bytes(&FIBONACCI),
+        ]);
         for _ in 0..16 {
-            state.update(Lane { inner: [0u64; 4] });
+            state.update(Lane::ZERO);
         }
-
-        state.inner[1].inner[0] ^= k0;
-        state.inner[1].inner[1] ^= k1;
-        state.inner[1].inner[2] ^= k0;
-        state.inner[1].inner[3] ^= k1;
+        state.0[1] = state.0[1].xor(k);
 
         state
     }
 
-    fn enc(&mut self, destination: &mut [u8; 32], source: &[u8; 32]) {
-        let p = Lane::from_bytes(source);
-        let c = {
-            let s = &self.inner;
-            Lane {
-                inner: [
-                    p.inner[0] ^ s[0].inner[0] ^ s[1].inner[1] ^ (s[2].inner[0] & s[3].inner[0]),
-                    p.inner[1] ^ s[0].inner[1] ^ s[1].inner[2] ^ (s[2].inner[1] & s[3].inner[1]),
-                    p.inner[2] ^ s[0].inner[2] ^ s[1].inner[3] ^ (s[2].inner[2] & s[3].inner[2]),
-                    p.inner[3] ^ s[0].inner[3] ^ s[1].inner[0] ^ (s[2].inner[3] & s[3].inner[3]),
-                ],
-            }
-        };
-        c.write(destination);
-        self.update(p);
+    #[inline(always)]
+    fn update(&mut self, m: Lane) {
+        let [s0, s1, s2, s3, s4] = &mut self.0;
+        *s0 = s0.xor(*s3).xor(s1.and(*s2)).rotl(13);
+        *s3 = s3.words([3, 0, 1, 2]);
+        *s1 = s1.xor(m).xor(*s4).xor(s2.and(*s3)).rotl(46);
+        *s4 = s4.words([2, 3, 0, 1]);
+        *s2 = s2.xor(m).xor(*s0).xor(s3.and(*s4)).rotl(38);
+        *s0 = s0.words([1, 2, 3, 0]);
+        *s3 = s3.xor(m).xor(*s1).xor(s4.and(*s0)).rotl(7);
+        *s1 = s1.words([2, 3, 0, 1]);
+        *s4 = s4.xor(m).xor(*s2).xor(s0.and(*s1)).rotl(4);
+        *s2 = s2.words([3, 0, 1, 2]);
     }
 
-    fn dec(&mut self, destination: &mut [u8; 32], source: &[u8; 32]) {
-        let c = Lane::from_bytes(source);
-        let p = {
-            let s = &self.inner;
-            Lane {
-                inner: [
-                    c.inner[0] ^ s[0].inner[0] ^ s[1].inner[1] ^ (s[2].inner[0] & s[3].inner[0]),
-                    c.inner[1] ^ s[0].inner[1] ^ s[1].inner[2] ^ (s[2].inner[1] & s[3].inner[1]),
-                    c.inner[2] ^ s[0].inner[2] ^ s[1].inner[3] ^ (s[2].inner[2] & s[3].inner[2]),
-                    c.inner[3] ^ s[0].inner[3] ^ s[1].inner[0] ^ (s[2].inner[3] & s[3].inner[3]),
-                ],
-            }
-        };
-        p.write(destination);
-        self.update(p);
+    #[inline(always)]
+    fn keystream(&self) -> Lane {
+        let [s0, s1, s2, s3, _] = &self.0;
+        s0.xor(s1.words([1, 2, 3, 0])).xor(s2.and(*s3))
     }
 
-    fn dec_partial(&mut self, destination: &mut [u8; 32], source: &[u8]) {
-        let len = source.len();
-        let mut src_padded = [0u8; 32];
-        src_padded[..len].copy_from_slice(source);
-        let c = Lane::from_bytes(&src_padded);
-        let p = {
-            let s = &self.inner;
-            Lane {
-                inner: [
-                    c.inner[0] ^ s[0].inner[0] ^ s[1].inner[1] ^ (s[2].inner[0] & s[3].inner[0]),
-                    c.inner[1] ^ s[0].inner[1] ^ s[1].inner[2] ^ (s[2].inner[1] & s[3].inner[1]),
-                    c.inner[2] ^ s[0].inner[2] ^ s[1].inner[3] ^ (s[2].inner[2] & s[3].inner[2]),
-                    c.inner[3] ^ s[0].inner[3] ^ s[1].inner[0] ^ (s[2].inner[3] & s[3].inner[3]),
-                ],
-            }
-        };
-        p.write(destination);
-        destination[len..].fill(0);
-        let p = Lane::from_bytes(destination);
-        self.update(p);
-    }
-
-    fn mac(&mut self, associated_data_length: usize, message_length: usize) -> Tag {
-        let t = Lane {
-            inner: [
-                associated_data_length as u64 * 8,
-                message_length as u64 * 8,
-                0,
-                0,
-            ],
-        };
-
-        {
-            let s = &mut self.inner;
-            s[4].inner[0] ^= s[0].inner[0];
-            s[4].inner[1] ^= s[0].inner[1];
-            s[4].inner[2] ^= s[0].inner[2];
-            s[4].inner[3] ^= s[0].inner[3];
+    fn absorb(&mut self, associated_data: &[u8]) {
+        let mut blocks = associated_data.chunks_exact(BLOCK);
+        for block in &mut blocks {
+            self.update(Lane::from_bytes(block.try_into().unwrap()));
         }
+        let tail = blocks.remainder();
+        if !tail.is_empty() {
+            self.update(Lane::from_partial(tail));
+        }
+    }
 
+    #[inline(always)]
+    fn seal_block(&mut self, plaintext: &[u8; BLOCK]) -> [u8; BLOCK] {
+        let p = Lane::from_bytes(plaintext);
+        let c = p.xor(self.keystream());
+        self.update(p);
+        c.to_bytes()
+    }
+
+    #[inline(always)]
+    fn open_block(&mut self, ciphertext: &[u8; BLOCK]) -> [u8; BLOCK] {
+        let p = Lane::from_bytes(ciphertext).xor(self.keystream());
+        self.update(p);
+        p.to_bytes()
+    }
+
+    fn seal_tail(&mut self, plaintext: &[u8], ciphertext: &mut [u8]) {
+        let p = Lane::from_partial(plaintext);
+        let c = p.xor(self.keystream()).to_bytes();
+        self.update(p);
+        ciphertext.copy_from_slice(&c[..plaintext.len()]);
+    }
+
+    fn open_tail(&mut self, ciphertext: &[u8], plaintext: &mut [u8]) {
+        let len = ciphertext.len();
+        let mut p = Lane::from_partial(ciphertext)
+            .xor(self.keystream())
+            .to_bytes();
+        p[len..].fill(0);
+        self.update(Lane::from_bytes(&p));
+        plaintext.copy_from_slice(&p[..len]);
+    }
+
+    fn tag(&mut self, associated_data_length: usize, message_length: usize) -> Tag {
+        let bits = |length: usize| (length as u64).wrapping_mul(8);
+        let lengths = Lane([bits(associated_data_length), bits(message_length), 0, 0]);
+        self.0[4] = self.0[4].xor(self.0[0]);
         for _ in 0..10 {
-            self.update(t);
+            self.update(lengths);
         }
-
-        let s = &mut self.inner;
-        s[0].inner[0] ^= s[1].inner[1] ^ (s[2].inner[0] & s[3].inner[0]);
-        s[0].inner[1] ^= s[1].inner[2] ^ (s[2].inner[1] & s[3].inner[1]);
-        s[0].inner[2] ^= s[1].inner[3] ^ (s[2].inner[2] & s[3].inner[2]);
-        s[0].inner[3] ^= s[1].inner[0] ^ (s[2].inner[3] & s[3].inner[3]);
-
-        let mut tag = [0u8; 16];
-        tag[0..8].copy_from_slice(&s[0].inner[0].to_le_bytes());
-        tag[8..16].copy_from_slice(&s[0].inner[1].to_le_bytes());
-
+        let mut tag = Tag::default();
+        tag.copy_from_slice(&self.keystream().to_bytes()[..16]);
         tag
+    }
+
+    fn verify(
+        &mut self,
+        associated_data_length: usize,
+        message: &mut [u8],
+        tag: &Tag,
+    ) -> Result<(), Error> {
+        let expected = self.tag(associated_data_length, message.len());
+        if bool::from(expected.ct_eq(tag)) {
+            Ok(())
+        } else {
+            message.fill(0);
+            Err(Error::InvalidTag)
+        }
     }
 }
 
-#[repr(transparent)]
+/// A MORUS-1280-128 instance bound to one key and one nonce.
 pub struct Morus(State);
 
 impl Morus {
-    /// Create a new AEAD instance.
-    /// `key` and `nonce` must be 16 bytes long.
+    /// Creates an instance for one message. Never reuse a nonce with the same key.
     pub fn new(nonce: &Nonce, key: &Key) -> Self {
-        Morus(State::new(key, nonce))
+        Self(State::new(key, nonce))
     }
 
-    /// Encrypts a message using Morus-1280-128
-    /// # Arguments
-    /// * `message` - Message
-    /// * `associated_data` - Associated data
-    /// # Returns
-    /// Encrypted message and authentication tag.
-    #[cfg(feature = "std")]
-    pub fn encrypt(mut self, message: &[u8], associated_data: &[u8]) -> (Vec<u8>, Tag) {
+    /// Encrypts `message` into `ciphertext` and returns the tag.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BufferSizeMismatch`] if `message` and `ciphertext` differ in length.
+    pub fn encrypt_to(
+        mut self,
+        message: &[u8],
+        ciphertext: &mut [u8],
+        associated_data: &[u8],
+    ) -> Result<Tag, Error> {
+        if message.len() != ciphertext.len() {
+            return Err(Error::BufferSizeMismatch);
+        }
         let state = &mut self.0;
-        let message_length = message.len();
-        let associated_data_length = associated_data.len();
-        let mut ciphertext = Vec::with_capacity(message_length);
-        let mut source = [0u8; 32];
-        let mut destination = [0u8; 32];
-        let mut i = 0;
-
-        while i + 32 <= associated_data_length {
-            source.copy_from_slice(&associated_data[i..][..32]);
-            state.enc(&mut destination, &source);
-            i += 32;
+        state.absorb(associated_data);
+        let mut input = message.chunks_exact(BLOCK);
+        let mut output = ciphertext.chunks_exact_mut(BLOCK);
+        for (p, c) in (&mut input).zip(&mut output) {
+            c.copy_from_slice(&state.seal_block(p.try_into().unwrap()));
+        }
+        let tail = input.remainder();
+        if !tail.is_empty() {
+            state.seal_tail(tail, output.into_remainder());
         }
 
-        if associated_data_length % 32 != 0 {
-            source.fill(0);
-            source[..associated_data_length % 32].copy_from_slice(&associated_data[i..]);
-            state.enc(&mut destination, &source);
+        Ok(state.tag(associated_data.len(), message.len()))
+    }
+
+    /// Encrypts `buffer` in place and returns the tag.
+    pub fn encrypt_in_place(mut self, buffer: &mut [u8], associated_data: &[u8]) -> Tag {
+        let state = &mut self.0;
+        state.absorb(associated_data);
+        let mut blocks = buffer.chunks_exact_mut(BLOCK);
+        for block in &mut blocks {
+            let c = state.seal_block(&(*block).try_into().unwrap());
+            block.copy_from_slice(&c);
+        }
+        let tail = blocks.into_remainder();
+        if !tail.is_empty() {
+            let mut p = [0; BLOCK];
+            p[..tail.len()].copy_from_slice(tail);
+            state.seal_tail(&p[..tail.len()], tail);
         }
 
-        i = 0;
+        state.tag(associated_data.len(), buffer.len())
+    }
 
-        while i + 32 <= message_length {
-            source.copy_from_slice(&message[i..][..32]);
-            state.enc(&mut destination, &source);
-            ciphertext.extend_from_slice(&destination);
-            i += 32;
-        }
-
-        if message_length % 32 != 0 {
-            source.fill(0);
-            source[..message_length % 32].copy_from_slice(&message[i..]);
-            state.enc(&mut destination, &source);
-            ciphertext.extend_from_slice(&destination[..message_length % 32]);
-        }
-
-        let tag = state.mac(associated_data_length, message_length);
-
+    /// Encrypts `message` and returns the ciphertext and tag.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+    pub fn encrypt(self, message: &[u8], associated_data: &[u8]) -> (alloc::vec::Vec<u8>, Tag) {
+        let mut ciphertext = message.to_vec();
+        let tag = self.encrypt_in_place(&mut ciphertext, associated_data);
         (ciphertext, tag)
     }
 
-    /// Encrypts a message in-place using Morus-1280-128
-    /// # Arguments
-    /// * `in_out_buffer` - Input and output buffer
-    /// * `associated_data` - Associated data
-    /// # Returns
-    /// Encrypted message and authentication tag.
-    pub fn encrypt_in_place(mut self, in_out_buffer: &mut [u8], associated_data: &[u8]) -> Tag {
+    /// Decrypts `ciphertext` into `message` after checking `tag`.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::BufferSizeMismatch`] if `ciphertext` and `message` differ in length.
+    /// - [`Error::InvalidTag`] if authentication fails; `message` is then zeroed.
+    pub fn decrypt_to(
+        mut self,
+        ciphertext: &[u8],
+        message: &mut [u8],
+        tag: &Tag,
+        associated_data: &[u8],
+    ) -> Result<(), Error> {
+        if ciphertext.len() != message.len() {
+            return Err(Error::BufferSizeMismatch);
+        }
         let state = &mut self.0;
-        let in_out_buffer_length = in_out_buffer.len();
-        let associated_data_length = associated_data.len();
-        let mut source = [0u8; 32];
-        let mut destination = [0u8; 32];
-        let mut i = 0;
-
-        while i + 32 <= associated_data_length {
-            source.copy_from_slice(&associated_data[i..][..32]);
-            state.enc(&mut destination, &source);
-            i += 32;
+        state.absorb(associated_data);
+        let mut input = ciphertext.chunks_exact(BLOCK);
+        let mut output = message.chunks_exact_mut(BLOCK);
+        for (c, p) in (&mut input).zip(&mut output) {
+            p.copy_from_slice(&state.open_block(c.try_into().unwrap()));
+        }
+        let tail = input.remainder();
+        if !tail.is_empty() {
+            state.open_tail(tail, output.into_remainder());
         }
 
-        if associated_data_length % 32 != 0 {
-            source.fill(0);
-            source[..associated_data_length % 32].copy_from_slice(&associated_data[i..]);
-            state.enc(&mut destination, &source);
-        }
-
-        i = 0;
-
-        while i + 32 <= in_out_buffer_length {
-            source.copy_from_slice(&in_out_buffer[i..][..32]);
-            state.enc(&mut destination, &source);
-            in_out_buffer[i..][..32].copy_from_slice(&destination);
-            i += 32;
-        }
-
-        if in_out_buffer_length % 32 != 0 {
-            source.fill(0);
-            source[..in_out_buffer_length % 32].copy_from_slice(&in_out_buffer[i..]);
-            state.enc(&mut destination, &source);
-            in_out_buffer[i..].copy_from_slice(&destination[..in_out_buffer_length % 32]);
-        }
-
-        state.mac(associated_data_length, in_out_buffer_length)
+        state.verify(associated_data.len(), message, tag)
     }
 
-    /// Decrypts a message using Morus-1280-128
-    /// # Arguments
-    /// * `ciphertext` - Ciphertext
-    /// * `tag` - Authentication tag
-    /// * `associated_data` - Associated data
-    /// # Returns
-    /// Decrypted message.
-    #[cfg(feature = "std")]
-    pub fn decrypt(
+    /// Decrypts `buffer` in place after checking `tag`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidTag`] if authentication fails; `buffer` is then zeroed.
+    pub fn decrypt_in_place(
         mut self,
+        buffer: &mut [u8],
+        tag: &Tag,
+        associated_data: &[u8],
+    ) -> Result<(), Error> {
+        let state = &mut self.0;
+        state.absorb(associated_data);
+        let mut blocks = buffer.chunks_exact_mut(BLOCK);
+        for block in &mut blocks {
+            let p = state.open_block(&(*block).try_into().unwrap());
+            block.copy_from_slice(&p);
+        }
+        let tail = blocks.into_remainder();
+        if !tail.is_empty() {
+            let mut c = [0; BLOCK];
+            c[..tail.len()].copy_from_slice(tail);
+            state.open_tail(&c[..tail.len()], tail);
+        }
+
+        state.verify(associated_data.len(), buffer, tag)
+    }
+
+    /// Decrypts `ciphertext` after checking `tag` and returns the message.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidTag`] if authentication fails.
+    #[cfg(feature = "alloc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
+    pub fn decrypt(
+        self,
         ciphertext: &[u8],
         tag: &Tag,
         associated_data: &[u8],
-    ) -> Result<Vec<u8>, crate::errors::Error> {
-        let state = &mut self.0;
-        let ciphertext_length = ciphertext.len();
-        let associated_data_length = associated_data.len();
-        let mut decrypted_message = Vec::with_capacity(ciphertext_length);
-        let mut source = [0u8; 32];
-        let mut destination = [0u8; 32];
-        let mut i = 0;
-
-        while i + 32 <= associated_data_length {
-            source.copy_from_slice(&associated_data[i..][..32]);
-            state.enc(&mut destination, &source);
-            i += 32;
-        }
-
-        if associated_data_length % 32 != 0 {
-            source.fill(0);
-            source[..associated_data_length % 32].copy_from_slice(&associated_data[i..]);
-            state.enc(&mut destination, &source);
-        }
-
-        i = 0;
-
-        while i + 32 <= ciphertext_length {
-            source.copy_from_slice(&ciphertext[i..][..32]);
-            state.dec(&mut destination, &source);
-            decrypted_message.extend_from_slice(&destination);
-            i += 32;
-        }
-
-        if ciphertext_length % 32 != 0 {
-            state.dec_partial(&mut destination, &ciphertext[i..]);
-            decrypted_message.extend_from_slice(&destination[0..ciphertext_length % 32]);
-        }
-
-        let tag2 = state.mac(associated_data_length, ciphertext_length);
-        let mut acc = 0;
-
-        for (a, b) in tag.iter().zip(tag2.iter()) {
-            acc |= a ^ b;
-        }
-
-        if acc != 0 {
-            decrypted_message.fill(0xaa);
-
-            return Err(crate::errors::Error::InvalidTag);
-        }
-
-        Ok(decrypted_message)
-    }
-
-    /// Decrypts a message in-place using Morus-1280-128
-    /// # Arguments
-    /// * `in_out_buffer` - Input and output buffer
-    /// * `tag` - Authentication tag
-    /// * `associated_data` - Associated data
-    pub fn decrypt_in_place(
-        mut self,
-        in_out_buffer: &mut [u8],
-        tag: &Tag,
-        associated_data: &[u8],
-    ) -> Result<(), crate::errors::Error> {
-        let state = &mut self.0;
-        let in_out_length = in_out_buffer.len();
-        let associated_data_length = associated_data.len();
-        let mut source = [0u8; 32];
-        let mut destination = [0u8; 32];
-        let mut i = 0;
-
-        while i + 32 <= associated_data_length {
-            source.copy_from_slice(&associated_data[i..][..32]);
-            state.enc(&mut destination, &source);
-            i += 32;
-        }
-
-        if associated_data_length % 32 != 0 {
-            source.fill(0);
-            source[..associated_data_length % 32].copy_from_slice(&associated_data[i..]);
-            state.enc(&mut destination, &source);
-        }
-
-        i = 0;
-
-        while i + 32 <= in_out_length {
-            source.copy_from_slice(&in_out_buffer[i..][..32]);
-            state.dec(&mut destination, &source);
-            in_out_buffer[i..][..32].copy_from_slice(&destination);
-            i += 32;
-        }
-
-        if in_out_length % 32 != 0 {
-            state.dec_partial(&mut destination, &in_out_buffer[i..]);
-            in_out_buffer[i..].copy_from_slice(&destination[0..in_out_length % 32]);
-        }
-
-        let tag2 = state.mac(associated_data_length, in_out_length);
-        let mut acc = 0;
-
-        for (a, b) in tag.iter().zip(tag2.iter()) {
-            acc |= a ^ b;
-        }
-
-        if acc != 0 {
-            in_out_buffer.fill(0xaa);
-
-            return Err(crate::errors::Error::InvalidTag);
-        }
-
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[cfg(feature = "std")]
-    fn test_morus() {
-        let m = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-        let ad = b"Comment numero un";
-        let key = b"YELLOW SUBMARINE";
-        let nonce = [0u8; 16];
-
-        let (c, tag) = Morus::new(&nonce, key).encrypt(m, ad);
-        let expected_c = [
-            113, 42, 233, 132, 67, 60, 238, 160, 68, 138, 106, 79, 53, 175, 212, 107, 66, 244, 45,
-            105, 49, 110, 66, 170, 84, 38, 77, 253, 137, 81, 41, 59, 110, 214, 118, 201, 168, 19,
-            231, 244, 39, 69, 230, 33, 13, 233, 200, 44, 74, 198, 127, 222, 87, 105, 92, 45, 30,
-            31, 47, 48, 38, 130, 241, 24, 198, 137, 89, 21, 222, 143, 166, 61, 225, 187, 121, 140,
-            122, 23, 140, 227, 41, 13, 254, 53, 39, 195, 112, 164, 198, 91, 224, 28, 165, 91, 122,
-            187, 38, 181, 115, 173, 233, 7, 108, 191, 155, 140, 6, 172, 199, 80, 71, 10, 69, 36,
-        ];
-        let expected_tag = [
-            254, 11, 243, 234, 96, 11, 3, 85, 235, 83, 93, 221, 53, 50, 14, 27,
-        ];
-        assert_eq!(c, expected_c);
-        assert_eq!(tag, expected_tag);
-
-        let m2 = Morus::new(&nonce, key).decrypt(&c, &tag, ad).unwrap();
-        assert_eq!(m2, m);
-    }
-
-    #[test]
-    fn test_morus_in_place() {
-        let m = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-        let ad = b"Comment numero un";
-        let key = b"YELLOW SUBMARINE";
-        let nonce = [0u8; 16];
-
-        let mut mc = m.to_vec();
-        let tag = Morus::new(&nonce, key).encrypt_in_place(&mut mc, ad);
-        let expected_mc = [
-            113, 42, 233, 132, 67, 60, 238, 160, 68, 138, 106, 79, 53, 175, 212, 107, 66, 244, 45,
-            105, 49, 110, 66, 170, 84, 38, 77, 253, 137, 81, 41, 59, 110, 214, 118, 201, 168, 19,
-            231, 244, 39, 69, 230, 33, 13, 233, 200, 44, 74, 198, 127, 222, 87, 105, 92, 45, 30,
-            31, 47, 48, 38, 130, 241, 24, 198, 137, 89, 21, 222, 143, 166, 61, 225, 187, 121, 140,
-            122, 23, 140, 227, 41, 13, 254, 53, 39, 195, 112, 164, 198, 91, 224, 28, 165, 91, 122,
-            187, 38, 181, 115, 173, 233, 7, 108, 191, 155, 140, 6, 172, 199, 80, 71, 10, 69, 36,
-        ];
-        let expected_tag = [
-            254, 11, 243, 234, 96, 11, 3, 85, 235, 83, 93, 221, 53, 50, 14, 27,
-        ];
-        assert_eq!(mc, expected_mc);
-        assert_eq!(tag, expected_tag);
-
-        Morus::new(&nonce, key)
-            .decrypt_in_place(&mut mc, &tag, ad)
-            .unwrap();
-        assert_eq!(mc, m);
+    ) -> Result<alloc::vec::Vec<u8>, Error> {
+        let mut message = alloc::vec![0; ciphertext.len()];
+        self.decrypt_to(ciphertext, &mut message, tag, associated_data)?;
+        Ok(message)
     }
 }

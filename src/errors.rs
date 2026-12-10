@@ -1,13 +1,21 @@
-use thiserror_no_std::Error as ThisError;
+//! Errors returned by sealing, opening and key agreement.
 
-#[derive(Debug, Clone, Copy, ThisError)]
+/// Why sealing, opening or key agreement failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    #[error("Invalid tag supplied during decryption")]
+    /// The tag does not authenticate the input: wrong key pair, wrong associated data,
+    /// or tampered nonce, tag or ciphertext. The output buffer has been zeroed.
+    #[error("invalid tag supplied during decryption")]
     InvalidTag,
-    #[error("Cannot generate random numbers")]
+    /// The random number generator failed to produce a nonce.
+    #[error("cannot generate random numbers")]
     RandomNumbersGenerationError,
-    #[error("Input & output buffer size mismatch during decryptions/encryptions")]
+    /// The input and output buffers differ in length.
+    #[error("input and output buffer lengths differ")]
     BufferSizeMismatch,
-    #[error("EdwardsPoint decompression failure, maybe bad public key")]
-    EdwardsPointDecompressionFailure,
+    /// The peer public key has small order ([`VerifyingKey::is_weak`](crate::VerifyingKey::is_weak)),
+    /// so the shared secret would be predictable.
+    #[error("peer public key has small order")]
+    WeakPublicKey,
 }

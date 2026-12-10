@@ -1,133 +1,77 @@
-//! Experimental [ECIES](https://en.wikipedia.org/wiki/Integrated_Encryption_Scheme) on [Twisted Edwards Curve25519](https://en.wikipedia.org/wiki/Curve25519) and [MORUS-1280-128](https://competitions.cr.yp.to/round3/morusv2.pdf)
-//!
-//! ## Notes
-//!
-//! - [Flexible Symmetric Cryptography - Impractical plaintext recovery attack](https://eprint.iacr.org/2018/464.pdf).
-//! - This work misuses the `sign & verify` keypair in the `ed25519` scheme for accomplishing `ECIES`. We call this, a perversion because we should only use the `ephemeral ones` (except for the recipient).
-//! - No security audits, and perhaps will not happen.
-//!
-//! ## Features
-//!
-//! - `no-std` environment (for example: [wasm](https://en.wikipedia.org/wiki/WebAssembly)):
-//!
-//! ```bash
-//! cargo add ecies-ed25519-morus --no-default-features --features="pure"
-//! ```
-//!
-//! - `std` environment (default):
-//!
-//! ```bash
-//! cargo add ecies-ed25519-morus
-//! ```
-//!
-//! - `std` and `aarch64` environment (for example: [Apple Silicon](https://en.wikipedia.org/wiki/Apple_silicon))
-//!
-//! ```bash
-//! cargo add ecies-ed25519-morus --features="aarch64-optimizations"
-//! ```
-//!
-//! ## Example
-//!
-//! ```rust
-//! use rand_core::RngCore;
-//! use ecies_ed25519_morus::{encrypt_into, decrypt_into};
-//!
-//! const BUFFER_SIZE: usize = 512 * 1024; // avoid higher than this to prevent stackoverflow
-//! let mut rng = rand_core::OsRng::default();
-//! let sender_keypair = ed25519_dalek::SigningKey::generate(&mut rng);
-//! let receiver_keypair = ed25519_dalek::SigningKey::generate(&mut rng);
-//! let sender_public = sender_keypair.verifying_key();
-//! let receiver_public = receiver_keypair.verifying_key();
-//! let mut random_message = [0u8; BUFFER_SIZE];
-//! let mut decrypted_message = [0u8; BUFFER_SIZE];
-//! let mut ciphertext = [0u8; BUFFER_SIZE];
-//! rng.fill_bytes(&mut random_message);
-//!
-//! let decrypt_materials = encrypt_into(
-//!     &mut rng,
-//!     &sender_keypair,
-//!     &receiver_public,
-//!     &[],
-//!     &random_message[..],
-//!     &mut ciphertext[..],
-//! )
-//! .unwrap();
-//! decrypt_into(
-//!     &decrypt_materials,
-//!     &receiver_keypair,
-//!     &sender_public,
-//!     &[],
-//!     &ciphertext[..],
-//!     &mut decrypted_message[..],
-//! )
-//! .unwrap();
-//!
-//! assert_eq!(random_message, decrypted_message);
-//! assert_ne!(sender_public, receiver_public);
-//! ```
-
-#![cfg_attr(not(feature = "std"), no_std)]
+#![doc = include_str!("../README.md")]
+#![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
-#![deny(warnings)]
+#![warn(missing_docs)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 pub mod errors;
+mod key;
 pub mod morus;
 
-pub(crate) mod helper;
+pub use ed25519_dalek::{self, SecretKey, SigningKey, VerifyingKey};
+pub use errors::Error;
+pub use key::{KDF_CONTEXT, OpeningKey, SealingKey};
+pub use rand_core;
 
+use rand_core::TryCryptoRng;
+
+/// MORUS-1280-128 tag carried in [`DecryptionMaterials`].
 pub type DecryptTag = morus::Tag;
+
+/// MORUS-1280-128 nonce carried in [`DecryptionMaterials`].
 pub type Nonce = morus::Nonce;
 
-pub const KDF_CONTEXT: &str = "ecies-ed25519-morus/kdf";
-
-#[doc(inline)]
-pub use ed25519_dalek::{SecretKey, SigningKey, VerifyingKey};
-pub use errors::Error;
-
-/// A struct containing `nonce` and `tag` for decryption purpose, a result of [encrypt_into]
-#[derive(Clone, Copy, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+/// Nonce and tag of one sealed message; the receiver needs both, with the ciphertext, to open it.
+///
+/// Neither is secret; framing is up to the caller, for example `nonce ‖ tag ‖ ciphertext`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct DecryptionMaterials {
+    /// Random nonce drawn for this message.
     pub nonce: Nonce,
+    /// Tag over the associated data and the ciphertext.
     pub tag: DecryptTag,
 }
 
-/// Encrypt function
+/// Seals one message from `sender_keypair` to `receiver_public_key`.
 ///
-/// ## Warning
+/// Runs the key agreement on every call; to send several messages to the same receiver,
+/// build a [`SealingKey`] once instead.
 ///
-/// Subsequent call will yield different [DecryptionMaterials], hence will produce different `ciphertext`
+/// # Errors
 ///
-/// ## Returns
-///
-/// - Success : [DecryptionMaterials], only valid for decrypting `ciphertext` of this function.
-/// - Errors  :
-///   * [Error::BufferSizeMismatch], happens when `message` and `ciphertext` buffer slice has different length.
-///   * [Error::RandomNumbersGenerationError], happens when [rng](rand_core::RngCore) can't produce numbers
-///   * [Error::EdwardsPointDecompressionFailure], happens when invalid [sender_keypair](SigningKey) or [receiver_public_key](VerifyingKey)
-///
-pub fn encrypt_into<RNG: rand_core::CryptoRng + rand_core::RngCore>(
-    rng: &mut RNG,
+/// - [`Error::WeakPublicKey`] if `receiver_public_key` has small order.
+/// - [`Error::BufferSizeMismatch`] if `message` and `ciphertext` differ in length.
+/// - [`Error::RandomNumbersGenerationError`] if `rng` fails.
+pub fn encrypt_into<R: TryCryptoRng + ?Sized>(
+    rng: &mut R,
     sender_keypair: &SigningKey,
     receiver_public_key: &VerifyingKey,
     associated_data: &[u8],
     message: &[u8],
     ciphertext: &mut [u8],
 ) -> Result<DecryptionMaterials, Error> {
-    let cipher_key = CipherKey::sender_generate(sender_keypair, receiver_public_key)?;
-
-    helper::morus_encrypt(rng, &cipher_key, associated_data, message, ciphertext)
+    SealingKey::new(sender_keypair, receiver_public_key)?.seal_into(
+        rng,
+        associated_data,
+        message,
+        ciphertext,
+    )
 }
 
-/// Decrypt function
+/// Opens one message `sender_public_key` sealed for `receiver_keypair`.
 ///
-/// ## Returns
+/// Runs the key agreement on every call; to open several messages from the same sender,
+/// build an [`OpeningKey`] once instead.
 ///
-/// - Success : [Ok(())]
-/// - Errors  :
-///   * [Error::BufferSizeMismatch], happens when `ciphertext` and `decrypted_message` buffer slice has different length.
-///   * [Error::InvalidTag], happens when invalid [DecryptionMaterials] supplied
-///   * [Error::EdwardsPointDecompressionFailure], happens when invalid [receiver_keypair](SigningKey) or [sender_public_key](VerifyingKey)
+/// # Errors
 ///
+/// - [`Error::WeakPublicKey`] if `sender_public_key` has small order.
+/// - [`Error::BufferSizeMismatch`] if `ciphertext` and `decrypted_message` differ in length.
+/// - [`Error::InvalidTag`] if authentication fails; `decrypted_message` is then zeroed.
 pub fn decrypt_into(
     decryption_materials: &DecryptionMaterials,
     receiver_keypair: &SigningKey,
@@ -136,144 +80,10 @@ pub fn decrypt_into(
     ciphertext: &[u8],
     decrypted_message: &mut [u8],
 ) -> Result<(), Error> {
-    let cipher_key = CipherKey::receiver_generate(receiver_keypair, sender_public_key)?;
-
-    helper::morus_decrypt(
+    OpeningKey::new(receiver_keypair, sender_public_key)?.open_into(
         decryption_materials,
-        &cipher_key,
         associated_data,
         ciphertext,
         decrypted_message,
     )
-}
-
-#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
-pub(crate) struct CipherKey {
-    pub(crate) inner: morus::Key,
-}
-
-impl CipherKey {
-    fn sender_generate(
-        sender_keypair: &SigningKey,
-        receiver_public_key: &VerifyingKey,
-    ) -> Result<Self, Error> {
-        let shared_secret = Self::generate_shared_secret(sender_keypair, receiver_public_key)?;
-        let mut master_key = [0u8; 64];
-        master_key[..32].copy_from_slice(&sender_keypair.verifying_key().as_bytes()[..]);
-        master_key[32..].copy_from_slice(&shared_secret[..]);
-        let inner = helper::derive_key(&master_key);
-
-        Ok(Self { inner })
-    }
-
-    fn receiver_generate(
-        receiver_keypair: &SigningKey,
-        sender_public_key: &VerifyingKey,
-    ) -> Result<Self, Error> {
-        let shared_secret = Self::generate_shared_secret(receiver_keypair, sender_public_key)?;
-        let mut master_key = [0u8; 64];
-        master_key[..32].copy_from_slice(&sender_public_key.as_bytes()[..]);
-        master_key[32..].copy_from_slice(&shared_secret[..]);
-        let inner = helper::derive_key(&master_key);
-
-        Ok(Self { inner })
-    }
-
-    fn generate_shared_secret(
-        keypair_alice: &SigningKey,
-        public_bob: &VerifyingKey,
-    ) -> Result<[u8; 32], Error> {
-        let pk_compressed = curve25519_dalek::edwards::CompressedEdwardsY(public_bob.to_bytes());
-        let pk_point = pk_compressed
-            .decompress()
-            .ok_or(Error::EdwardsPointDecompressionFailure)?;
-        let sk_scalar = curve25519_dalek::Scalar::from_bytes_mod_order(
-            curve25519_dalek::scalar::clamp_integer(keypair_alice.to_scalar_bytes()),
-        );
-        let shared_point = pk_point * sk_scalar;
-        let shared_point_compressed = shared_point.compress();
-
-        Ok(shared_point_compressed.to_bytes())
-    }
-}
-
-#[cfg(test)]
-mod unit_tests {
-    use super::*;
-    use rand_core::RngCore;
-
-    const REPETITION: usize = 32;
-    const BUFFER_SIZE: usize = 512 * 1024; // avoid higher than this to prevent stackoverflow
-
-    #[test]
-    fn test_encrypt_decrypt_always_successful() {
-        for _ in 0..REPETITION {
-            let mut rng = rand_core::OsRng::default();
-            let sender_keypair = ed25519_dalek::SigningKey::generate(&mut rng);
-            let receiver_keypair = ed25519_dalek::SigningKey::generate(&mut rng);
-            let sender_public = sender_keypair.verifying_key();
-            let receiver_public = receiver_keypair.verifying_key();
-            let mut random_message = [0u8; BUFFER_SIZE];
-            let mut decrypted_message = [0u8; BUFFER_SIZE];
-            let mut ciphertext = [0u8; BUFFER_SIZE];
-            rng.fill_bytes(&mut random_message);
-
-            let decrypt_materials = encrypt_into(
-                &mut rng,
-                &sender_keypair,
-                &receiver_public,
-                &[],
-                &random_message[..],
-                &mut ciphertext[..],
-            )
-            .unwrap();
-            decrypt_into(
-                &decrypt_materials,
-                &receiver_keypair,
-                &sender_public,
-                &[],
-                &ciphertext[..],
-                &mut decrypted_message[..],
-            )
-            .unwrap();
-
-            assert_eq!(random_message, decrypted_message);
-            assert_ne!(sender_public, receiver_public);
-        }
-    }
-
-    #[test]
-    fn test_idempotent_keys_yield_different() {
-        for _ in 0..REPETITION {
-            let mut rng = rand_core::OsRng::default();
-            let sender_keypair = ed25519_dalek::SigningKey::generate(&mut rng);
-            let receiver_keypair = ed25519_dalek::SigningKey::generate(&mut rng);
-            let receiver_public = receiver_keypair.verifying_key();
-            let mut random_message = [0u8; BUFFER_SIZE];
-            let mut ciphertext_0 = [0u8; BUFFER_SIZE];
-            let mut ciphertext_1 = [0u8; BUFFER_SIZE];
-            rng.fill_bytes(&mut random_message);
-
-            let _ = encrypt_into(
-                &mut rng,
-                &sender_keypair,
-                &receiver_public,
-                &[],
-                &random_message[..],
-                &mut ciphertext_0[..],
-            )
-            .unwrap();
-            let _ = encrypt_into(
-                &mut rng,
-                &sender_keypair,
-                &receiver_public,
-                &[],
-                &random_message[..],
-                &mut ciphertext_1[..],
-            )
-            .unwrap();
-
-            assert_ne!(ciphertext_0, ciphertext_1);
-        }
-    }
 }

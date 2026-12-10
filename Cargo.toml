@@ -1,52 +1,47 @@
 [package]
 name = "ecies-ed25519-morus"
-version = "0.2.0"
-edition = "2021"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
 authors = ["Aditya Kresna <aditya.kresna@outlook.co.id>"]
-categories = ["cryptography", "no-std::no-alloc"]
-description = "Experimental Integrated Encryption Scheme on Ed25519 using MORUS-1280-128 and Blake3"
+categories = ["cryptography", "no-std", "no-std::no-alloc"]
+description = "Experimental Integrated Encryption Scheme on Ed25519 using MORUS-1280-128 and BLAKE3"
+documentation = "https://docs.rs/ecies-ed25519-morus"
 keywords = ["ecies", "encryption", "ed25519", "curve25519", "morus"]
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/ujang360/ecies-ed25519-morus"
+repository = "https://github.com/bamboolabs-foundation/ecies-ed25519-morus"
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+features = ["serde"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std"]
-std = [
-    "blake3/std",
-    "ed25519-dalek/std",
-    "hex/std",
-    "rand_core/std",
-    "thiserror-no-std/std",
-    "zeroize/std",
-]
-aarch64-optimizations = ["blake3/neon", "zeroize/aarch64"]
+std = ["alloc", "blake3/std"]
+alloc = []
+serde = ["dep:serde"]
 pure = ["blake3/pure"]
+aarch64-optimizations = ["blake3/neon"]
 
 [dependencies]
-arrayref = "0.3.7"
-blake3 = { version = "1.4.0", default-features = false }
-curve25519-dalek = { version = "4.0.0-rc.3", default-features = false, features = [
-    "precomputed-tables",
-    "rand_core",
-    "serde",
-    "zeroize",
-] }
-ed25519-dalek = { version = "2.0.0-rc.3", default-features = false, features = [
-    "fast",
-    "rand_core",
-    "serde",
-    "signature",
-    "zeroize",
-] }
-hex = { version = "0.4.3", default-features = false }
-rand_core = { version = "0.6.4", default-features = false, features = [
-    "getrandom",
-    "serde",
-] }
-serde = { version = "1.0.164", default-features = false, features = ["derive"] }
-thiserror-no-std = "2.0.2"
-zeroize = { version = "1.6.0", default-features = false, features = [
-    "derive",
-    "serde",
-] }
+blake3 = { version = "1.8.9", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "rand_core", "zeroize"] }
+rand_core = { version = "0.10.1", default-features = false }
+serde = { version = "1.0.230", default-features = false, features = ["derive"], optional = true }
+subtle = { version = "2.6.1", default-features = false }
+thiserror = { version = "2.0.21", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["derive"] }
+
+[dev-dependencies]
+criterion = "0.8.2"
+curve25519-dalek = "5.1.0"
+getrandom = { version = "0.4.4", features = ["sys_rng"] }
+morus = "0.1.6"
+proptest = "1.12.0"
+rand_chacha = "0.10.0"
+
+[[bench]]
+name = "ecies"
+harness = false
