@@ -1,0 +1,28 @@
+[package]
+name = "edmorbox-comparison"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+aegis-pure = ["aegis/pure-rust"]
+
+[dependencies]
+aegis = "0.9.22"
+aes-gcm = "0.11.1"
+chacha20poly1305 = "0.11.0"
+edmorbox = { path = ".." }
+ring = "0.17.14"
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "aead"
+harness = false
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1

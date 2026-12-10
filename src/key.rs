@@ -12,7 +12,7 @@ use crate::{DecryptionMaterials, Error, Nonce};
 /// The key is `derive_key(KDF_CONTEXT, sender_public ‖ receiver_public ‖ shared_point)`,
 /// truncated to the 16-byte MORUS-1280-128 key, where `shared_point` is the compressed
 /// Edwards point `clamp(own_scalar) · peer_public`.
-pub const KDF_CONTEXT: &str = "ecies-ed25519-morus 2026-12-11 MORUS-1280-128 sealing key";
+pub const KDF_CONTEXT: &str = "edmorbox 2026-12-11 MORUS-1280-128 sealing key";
 
 /// The sender's half of a sender → receiver channel: seals messages only that receiver can open.
 ///
@@ -22,7 +22,7 @@ pub const KDF_CONTEXT: &str = "ecies-ed25519-morus 2026-12-11 MORUS-1280-128 sea
 /// # Examples
 ///
 /// ```
-/// use ecies_ed25519_morus::{OpeningKey, SealingKey, SigningKey};
+/// use edmorbox::{OpeningKey, SealingKey, SigningKey};
 ///
 /// let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
 /// let alice = SigningKey::generate(&mut rng);
@@ -39,7 +39,7 @@ pub const KDF_CONTEXT: &str = "ecies-ed25519-morus 2026-12-11 MORUS-1280-128 sea
 ///     from_alice.open_into(&materials, b"header", &ciphertext, &mut opened)?;
 ///     assert_eq!(opened, message);
 /// }
-/// # Ok::<(), ecies_ed25519_morus::Error>(())
+/// # Ok::<(), edmorbox::Error>(())
 /// ```
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SealingKey(morus::Key);

@@ -1,15 +1,13 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use ecies_ed25519_morus::{
-    OpeningKey, SealingKey, SigningKey, decrypt_into, encrypt_into, morus::Morus,
-};
+use edmorbox::{OpeningKey, SealingKey, SigningKey, decrypt_into, encrypt_into, morus::Morus};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 
 const SIZES: [usize; 4] = [32, 1024, 64 * 1024, 1024 * 1024];
 
-fn ecies(c: &mut Criterion) {
+fn sealing(c: &mut Criterion) {
     let mut rng = ChaCha20Rng::from_seed([7; 32]);
     let alice = SigningKey::from_bytes(&[1; 32]);
     let bob = SigningKey::from_bytes(&[2; 32]);
@@ -72,5 +70,5 @@ fn morus(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, ecies, morus);
+criterion_group!(benches, sealing, morus);
 criterion_main!(benches);

@@ -13,14 +13,14 @@
 //! Every method consumes the [`Morus`] instance: one key/nonce pair, one message.
 //!
 //! ```
-//! use ecies_ed25519_morus::morus::Morus;
+//! use edmorbox::morus::Morus;
 //!
 //! let (key, nonce) = ([7; 16], [9; 16]);
 //! let mut buffer = *b"attack at dawn";
 //! let tag = Morus::new(&nonce, &key).encrypt_in_place(&mut buffer, b"ad");
 //! Morus::new(&nonce, &key).decrypt_in_place(&mut buffer, &tag, b"ad")?;
 //! assert_eq!(&buffer, b"attack at dawn");
-//! # Ok::<(), ecies_ed25519_morus::Error>(())
+//! # Ok::<(), edmorbox::Error>(())
 //! ```
 
 use subtle::ConstantTimeEq;

@@ -1,13 +1,13 @@
 [package]
-name = "ecies-ed25519-morus"
-version = "0.3.1"
+name = "edmorbox"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Aditya Kresna <aditya.kresna@outlook.co.id>"]
 categories = ["cryptography", "no-std", "no-std::no-alloc"]
-description = "Deprecated: renamed to edmorbox. Experimental public-key encryption on Ed25519 keys using MORUS-1280-128 and BLAKE3"
-documentation = "https://docs.rs/ecies-ed25519-morus"
-keywords = ["ecies", "encryption", "ed25519", "curve25519", "morus"]
+description = "Experimental authenticated public-key encryption between Ed25519 key pairs, using MORUS-1280-128 and BLAKE3"
+documentation = "https://docs.rs/edmorbox"
+keywords = ["encryption", "ed25519", "morus", "aead", "crypto-box"]
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/bamboolabs-foundation/edmorbox"
@@ -43,5 +43,5 @@ proptest = "1.12.0"
 rand_chacha = "0.10.0"
 
 [[bench]]
-name = "ecies"
+name = "edmorbox"
 harness = false

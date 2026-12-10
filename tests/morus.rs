@@ -1,4 +1,4 @@
-use ecies_ed25519_morus::{Error, morus::Morus};
+use edmorbox::{Error, morus::Morus};
 use proptest::{collection::vec, prelude::*};
 
 const KEY: &[u8; 16] = b"YELLOW SUBMARINE";
