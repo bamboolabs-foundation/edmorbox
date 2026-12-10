@@ -1,16 +1,16 @@
 [package]
 name = "ecies-ed25519-morus"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Aditya Kresna <aditya.kresna@outlook.co.id>"]
 categories = ["cryptography", "no-std", "no-std::no-alloc"]
-description = "Experimental Integrated Encryption Scheme on Ed25519 using MORUS-1280-128 and BLAKE3"
+description = "Deprecated: renamed to edmorbox. Experimental public-key encryption on Ed25519 keys using MORUS-1280-128 and BLAKE3"
 documentation = "https://docs.rs/ecies-ed25519-morus"
 keywords = ["ecies", "encryption", "ed25519", "curve25519", "morus"]
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/bamboolabs-foundation/ecies-ed25519-morus"
+repository = "https://github.com/bamboolabs-foundation/edmorbox"
 include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [package.metadata.docs.rs]

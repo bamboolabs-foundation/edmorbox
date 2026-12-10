@@ -2,12 +2,14 @@
 
 [![crates.io](https://img.shields.io/crates/v/ecies-ed25519-morus?logo=rust)](https://crates.io/crates/ecies-ed25519-morus)
 [![docs.rs](https://img.shields.io/docsrs/ecies-ed25519-morus?logo=docs.rs)](https://docs.rs/ecies-ed25519-morus)
-[![CI](https://github.com/bamboolabs-foundation/ecies-ed25519-morus/actions/workflows/ci.yml/badge.svg)](https://github.com/bamboolabs-foundation/ecies-ed25519-morus/actions/workflows/ci.yml)
+[![CI](https://github.com/bamboolabs-foundation/edmorbox/actions/workflows/ci.yml/badge.svg)](https://github.com/bamboolabs-foundation/edmorbox/actions/workflows/ci.yml)
 [![downloads](https://img.shields.io/crates/d/ecies-ed25519-morus)](https://crates.io/crates/ecies-ed25519-morus)
-[![license](https://img.shields.io/crates/l/ecies-ed25519-morus)](https://github.com/bamboolabs-foundation/ecies-ed25519-morus/blob/main/LICENSE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.85-blue?logo=rust)](https://github.com/bamboolabs-foundation/ecies-ed25519-morus/blob/main/Cargo.toml)
+[![license](https://img.shields.io/crates/l/ecies-ed25519-morus)](https://github.com/bamboolabs-foundation/edmorbox/blob/main/LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-1.85-blue?logo=rust)](https://github.com/bamboolabs-foundation/edmorbox/blob/main/Cargo.toml)
 [![no_std](https://img.shields.io/badge/no__std-compatible-success)](#features)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success)](https://github.com/rust-secure-code/safety-dance/)
+
+> **Renamed to [`edmorbox`](https://crates.io/crates/edmorbox).** 0.3.1 is the last release under this name and only adds this notice. `edmorbox` has the same API but its own KDF context, so ciphertexts do not interoperate with this crate.
 
 An experimental [Integrated Encryption Scheme](https://en.wikipedia.org/wiki/Integrated_Encryption_Scheme): a static [Ed25519](https://en.wikipedia.org/wiki/EdDSA#Ed25519) key agreement, a [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) key derivation and the [MORUS-1280-128](https://competitions.cr.yp.to/round3/morusv2.pdf) authenticated cipher.
 
@@ -135,7 +137,7 @@ On this CPU, the AVX2 scalar multiplication lowers the clock for the MORUS pass 
 ## Inspirations
 
 - [ecies-ed25519](https://github.com/phayes/ecies-ed25519): AES-GCM with ephemeral key pairs.
-- [rust-morus](https://github.com/jedisct1/rust-morus): the MORUS implementation this crate adapts, with the changes listed at the top of [`src/morus.rs`](https://github.com/bamboolabs-foundation/ecies-ed25519-morus/blob/main/src/morus.rs).
+- [rust-morus](https://github.com/jedisct1/rust-morus): the MORUS implementation this crate adapts, with the changes listed at the top of [`src/morus.rs`](https://github.com/bamboolabs-foundation/edmorbox/blob/main/src/morus.rs).
 
 ## Roadmap
 
@@ -148,4 +150,4 @@ On this CPU, the AVX2 scalar multiplication lowers the clock for the MORUS pass 
 
 ## License
 
-[MIT](https://github.com/bamboolabs-foundation/ecies-ed25519-morus/blob/main/LICENSE). Changes per release: [CHANGELOG](https://github.com/bamboolabs-foundation/ecies-ed25519-morus/blob/main/CHANGELOG.md).
+[MIT](https://github.com/bamboolabs-foundation/edmorbox/blob/main/LICENSE). Changes per release: [CHANGELOG](https://github.com/bamboolabs-foundation/edmorbox/blob/main/CHANGELOG.md).

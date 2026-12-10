@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+Deprecated: the crate continues as [`edmorbox`](https://crates.io/crates/edmorbox). No code changes.
+
 ## 0.3.0
 
 Breaking: ciphertexts from 0.2.x do not decrypt with 0.3.0, and the reverse.
